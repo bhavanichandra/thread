@@ -6,8 +6,8 @@
 
 THREAD is a distributed transaction tracing framework and AI-powered recovery platform.
 Services publish a 5-field contract to RabbitMQ and log to Splunk. When something fails,
-an AI agent investigates via **Splunk MCP Server**, the **Cisco Deep Time Series Model**
-calculates a dynamic replay limit, and one-click recovery lands in Slack — in under 30 seconds.
+an AI agent fires 6 queries through the **Splunk MCP Server**, scores the anomaly using
+Splunk's `anomalydetect` command, and delivers one-click recovery to ops in Slack — in under 30 seconds.
 
 ![High Level Architecture](./high-level-architecture.svg)
 
@@ -19,9 +19,9 @@ calculates a dynamic replay limit, and one-click recovery lands in Slack — in 
 
 ## The Problem
 
-In distributed systems, a failed request requires engineers to manually trace logs across
-multiple services (30–90 min), decide whether to retry by intuition, and execute the replay
-manually. THREAD automates all three steps.
+In any distributed system — whether it's a payment timing out, an inventory sync failing,
+or an API gateway dropping requests — a single failure means 30–90 minutes of manual log
+hunting across services. THREAD automates all three steps: investigate, decide, recover.
 
 ---
 
@@ -45,19 +45,19 @@ sequenceDiagram
     RMQ->>TP: consume thread_logs_queue
 
     rect rgb(46, 16, 101)
-        Note over TP,MCP: 6 MCP calls · SSE + JSON-RPC 2.0
+        Note over TP,MCP: 6 × splunk_run_query · Streamable HTTP + JSON-RPC 2.0
         TP->>MCP: splunk_run_query — transaction_chain
         TP->>MCP: splunk_run_query — failure_details
         TP->>MCP: splunk_run_query — service_health
         TP->>MCP: splunk_run_query — system_errors
         TP->>MCP: splunk_run_query — error_rate_timeseries
-        TP->>MCP: anomalydetect (Cisco Deep Time Series Model)
+        TP->>MCP: splunk_run_query — anomalydetect error_rate
         MCP->>SE: SPL search (thread_logs index)
     end
 
     Note over TP: InvestigationResult built<br/>anomaly_score · replay_limit · failure_class
 
-    TP->>SLK: Block Kit alert + [Transaction Chain][AI Analysis][Replay]
+    TP->>SLK: Block Kit alert + [Transaction Chain][Replay]
     SLK->>OPS: notification in #thread-alerts
     OPS->>SLK: click ▶ Replay
     SLK-->>TP: action → slack_messages_queue (ack in <3s)
@@ -71,13 +71,13 @@ sequenceDiagram
 |-----------|---------|
 | `demo_services/` | 3 FastAPI microservices (order/payment/inventory) |
 | `demo_services/thread_publisher.py` | THREAD contract: publish to RabbitMQ + Splunk HEC |
-| `thread_platform/agent/investigator.py` | 6-query MCP investigation + Cisco DTMS anomaly detection |
-| `thread_platform/agent/dashboard_gen.py` | Groq-generated SPL search deep-link (AI Analysis button) |
+| `thread_platform/agent/investigator.py` | 6-query MCP investigation + `anomalydetect` anomaly scoring |
+| `thread_platform/agent/dashboard_gen.py` | Groq-generated SPL search deep-link (Transaction Chain button) |
 | `thread_platform/consumers/` | RabbitMQ consumers (logs + Slack messages) |
 | `thread_platform/replay/` | Replay engine (reads original request body from SQLite) |
-| `thread_platform/slack/commands.py` | Slash commands: `/thread-fail`, `/thread-search`, `/thread-status`, `/thread-analyse` |
+| `thread_platform/slack/commands.py` | Slash commands: `/thread-fail`, `/thread-recover`, `/thread-search`, `/thread-status`, `/thread-analyse` |
 | `thread_platform/slack/` | Slack bot (Socket Mode, Block Kit alerts) |
-| `thread_platform/splunk/mcp_client.py` | Splunk MCP client — 6 named queries + `saia_generate_spl` |
+| `thread_platform/splunk/mcp_client.py` | MCP client — `splunk_run_query` (6 queries) + `saia_generate_spl` |
 | `thread_platform/store/` | SQLite schema and CRUD (24h TTL) |
 
 ---
@@ -211,30 +211,56 @@ curl.exe -X POST http://localhost:8001/api/v1/orders `
 
 ## AI Investigation Pipeline
 
-When a `REQUEST_ERROR` hits Splunk and the webhook fires, THREAD runs 5 MCP queries:
+When a `REQUEST_ERROR` hits Splunk and the webhook fires, THREAD opens a persistent MCP
+session over **Streamable HTTP + JSON-RPC 2.0** and fires 6 `splunk_run_query` calls:
 
 ```
-[THREAD:MCP] get_transaction_chain(abc-123...)      →   6 results (234ms)
-[THREAD:MCP] get_failure_details(abc-123...)        →   1 results (187ms)
-[THREAD:MCP] get_service_health(payment-service)    →   1 results (203ms)
-[THREAD:MCP] get_system_errors()                    →   2 results (198ms)
-[THREAD:MCP] get_error_rate_timeseries(payment...)  →  12 results (241ms)
-[THREAD:MCP] Investigation complete for abc-123...
+[THREAD:MCP] Available tools (14): splunk_run_query, saia_generate_spl, ...
+[THREAD:MCP] get_transaction_chain(abc-123...)         →   6 results (234ms)
+[THREAD:MCP] get_failure_details(abc-123...)           →   1 results (187ms)
+[THREAD:MCP] get_service_health(payment-service)       →   1 results (203ms)
+[THREAD:MCP] get_system_errors()                       →   2 results (198ms)
+[THREAD:MCP] get_error_rate_timeseries(payment...)     →  12 results (241ms)
+[THREAD:MCP] dtms_anomalydetect(payment-service)       →   8 results (289ms)
 [THREAD:MCP]   Failed service:  payment-service
 [THREAD:MCP]   Error rate:      4.2%
-[THREAD:MCP]   Anomaly score:   0.23
-[THREAD:MCP]   Forecast trend:  RECOVERING
-[THREAD:MCP]   Replay limit L:  2
+[THREAD:MCP]   Anomaly score:   1.00
+[THREAD:MCP]   Forecast trend:  STABLE
+[THREAD:MCP]   Replay limit L:  0
+Anomaly score: 1.00 [cisco_dtms]
 ```
 
-Results are posted to Slack as a Block Kit message with Replay / Skip / Escalate buttons.
+The 6th query uses Splunk's `anomalydetect` SPL command to detect outliers in the error
+rate timeseries. Results are posted to Slack as a Block Kit message with **Transaction Chain**
+and **Replay** buttons.
+
+### MCP Tools Used
+
+| Tool | When |
+|------|------|
+| `list_tools` | Platform startup — logs all 14 available MCP tools |
+| `splunk_run_query` | Every investigation (×5 named queries + `anomalydetect`) |
+| `splunk_run_query` | `/thread-search` natural language query execution |
+| `saia_generate_spl` | `/thread-search` — converts plain English to SPL (Groq fallback if unavailable) |
 
 ### AI Backends
 
 | Flag | Backend |
 |------|---------|
 | `SPLUNK_AI_ENABLED=false` | Heuristic anomaly detection (local dev, default) |
-| `SPLUNK_AI_ENABLED=true` | Cisco Deep Time Series Model (Splunk Cloud trial only) |
+| `SPLUNK_AI_ENABLED=true` | Splunk `anomalydetect` via MCP (Splunk Cloud trial) |
+
+---
+
+## Slack Slash Commands
+
+| Command | What it does |
+|---------|-------------|
+| `/thread-fail` | Injects a payment failure and triggers a full investigation |
+| `/thread-recover` | Replays the last failed transaction |
+| `/thread-status` | Shows current service health across all 3 services |
+| `/thread-search <query>` | Plain-English Splunk search — `saia_generate_spl` → Groq fallback → `splunk_run_query` → results table |
+| `/thread-analyse <correlation_id>` | Runs a fresh investigation on a specific correlation ID |
 
 ---
 
@@ -246,9 +272,11 @@ Results are posted to Slack as a Block Kit message with Replay / Skip / Escalate
 | Message bus | RabbitMQ (task queue) |
 | Request storage | SQLite (replay capture, 24h TTL) |
 | Log ingestion | Splunk HEC (port 8088) |
-| Data store | Splunk Enterprise |
-| AI queries | Splunk MCP Server |
-| AI analytics | Cisco Deep Time Series Model (Splunk Hosted) |
+| Data store | Splunk Enterprise / Splunk Cloud |
+| MCP transport | Streamable HTTP + JSON-RPC 2.0 |
+| AI queries | Splunk MCP Server (`splunk_run_query`, `saia_generate_spl`) |
+| Anomaly detection | Splunk `anomalydetect` SPL command via MCP |
+| NL search | Groq LLM → SPL → `splunk_run_query` |
 | Ops interface | Slack (Socket Mode, Block Kit) |
 | Secret management | Infisical CLI |
 | Containers | Docker, Docker Compose |
@@ -274,7 +302,7 @@ Results are posted to Slack as a Block Kit message with Replay / Skip / Escalate
 
 - **Track:** Observability
 - **Event:** Splunk Agentic Ops Hackathon 2026
-- **Splunk capabilities used:** MCP Server, Cisco Deep Time Series Model (hosted), HEC, Alerts, REST API
+- **Splunk capabilities used:** MCP Server (`splunk_run_query`, `saia_generate_spl`), `anomalydetect` SPL, HEC, Alerts, REST API
 
 ---
 

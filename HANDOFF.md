@@ -40,11 +40,24 @@ Order placed → payment fails → REQUEST_ERROR on RabbitMQ
 - Cleaner Replay button: red `🔁 Replay (L=N)` when safe; grey `↩ Replay anyway` when `recommended_limit=0`
 - **Removed AI Analysis button entirely** (Groq search deep-link was confusing — both buttons opened Splunk search)
 
-### README Updated (`README.md`)
+### README + Docs Fully Updated
 
-- Both Mermaid diagrams updated: 6 MCP calls, Cisco DTMS in sequence, removed dashboard XML generation, fixed button labels
-- Component table expanded with slash commands, `dashboard_gen.py`, `mcp_client.py`
-- `![High Level Architecture](./high-level-architecture.svg)` added at top (user is creating this file in draw.io — **not yet committed**)
+**README.md:**
+- Sequence diagram: `SSE` → `Streamable HTTP + JSON-RPC 2.0`, 6th call now `splunk_run_query — anomalydetect error_rate`, buttons fixed to `[Transaction Chain][Replay]`
+- AI Investigation Pipeline: "5 MCP queries" → 6, added `dtms_anomalydetect` to terminal output, added `list_tools` startup line
+- New MCP Tools table: `list_tools`, `splunk_run_query` (6 queries + nl_search), `saia_generate_spl`
+- New Slack Slash Commands table: all 5 commands with descriptions
+- Tech Stack: split into MCP transport / AI queries / anomaly detection / NL search rows
+- Problem statement: generalised beyond payment scenario
+- `![High Level Architecture](./high-level-architecture.svg)` at top (user creating in draw.io — **not yet committed**)
+
+**CLAUDE.md:**
+- Architecture block: 5 queries → `6 × splunk_run_query`
+- Decision #6: updated to reflect 6 queries + `saia_generate_spl`
+- Decision #7: `anomalydetect` is the 6th `splunk_run_query` call, not a separate Cisco API
+- Decision #8: dashboard creation cancelled — `__raw` read-only; `dashboard_gen.py` makes search deep-links instead
+- Tech stack: accurate MCP tool names
+- Build state: all completed tasks marked done, only BHA-36 + BHA-38 remaining
 
 ---
 

@@ -26,7 +26,7 @@ Services (any language)
   └── publish to RabbitMQ ──→ Thread Service → SQLite  [replay]
 
 Splunk detects REQUEST_ERROR ──→ webhook ──→ Thread Service
-Thread Service ──→ Splunk MCP (5 queries) + heuristic anomaly ──→ InvestigationResult
+Thread Service ──→ Splunk MCP (6 × splunk_run_query) ──→ InvestigationResult
 Thread Service ──→ Slack #thread-alerts (Block Kit + buttons)
 
 User clicks Replay ──→ Slack handler ack() ──→ slack_messages_queue
@@ -51,17 +51,18 @@ Thread Service consumer ──→ SQLite lookup ──→ re-execute original re
 5. **Slack as UI** — no custom dashboard. Slack is where ops teams live.
    Block Kit messages + buttons = the entire ops interface.
 
-6. **MCP is the star** — Splunk MCP Server runs 5 SPL queries per investigation.
-   Every query is logged with timing (`[THREAD:MCP]` prefix) so judges can see
-   it working in the terminal during the demo.
+6. **MCP is the star** — Splunk MCP Server runs 6 `splunk_run_query` calls per
+   investigation over Streamable HTTP + JSON-RPC 2.0. Every query is logged with
+   timing (`[THREAD:MCP]` prefix) so judges can see it working in the terminal.
+   `saia_generate_spl` is also called via MCP for `/thread-search`.
 
-7. **Cisco DTMS is cloud-only** — local Docker Splunk doesn't have hosted models.
-   Use `SPLUNK_AI_ENABLED=false` for local dev (heuristic fallback).
-   Set `SPLUNK_AI_ENABLED=true` when Splunk Cloud trial is active.
+7. **anomalydetect is the 6th MCP call** — `| anomalydetect error_rate` runs as
+   a standard `splunk_run_query` call via MCP. On Splunk Cloud (`SPLUNK_AI_ENABLED=true`)
+   this uses Splunk's hosted ML. Falls back to heuristic on any error or locally.
 
-8. **AI-generated Splunk dashboards** — THREAD auto-creates a Splunk dashboard
-   per failure investigation using AI-generated SPL (Groq/Claude). No manually
-   built dashboard XML anywhere.
+8. **No Splunk dashboard creation** — POST via `__raw` proxy returns 303 on Splunk
+   Cloud (read-only). `dashboard_gen.py` generates a Groq SPL search deep-link
+   instead (Transaction Chain button). No dashboard XML anywhere.
 
 ---
 
@@ -104,8 +105,10 @@ every RabbitMQ message:
 | Request storage | SQLite (via `sqlite3` stdlib) |
 | Log ingestion | Splunk HEC port 8088 |
 | Data store | Splunk Enterprise (Docker: `splunk/splunk:latest`) |
-| AI queries | Splunk MCP Server port 7700 |
-| AI analytics | Heuristic (local) / Cisco DTMS (Splunk Cloud) |
+| AI queries | Splunk MCP Server (`splunk_run_query`, `saia_generate_spl`, `list_tools`) |
+| MCP transport | Streamable HTTP + JSON-RPC 2.0 |
+| Anomaly detection | `anomalydetect` SPL via `splunk_run_query` (Splunk Cloud ML) |
+| NL search | Groq LLM → SPL → `splunk_run_query` (`saia_generate_spl` fallback primary) |
 | Ops interface | Slack (Socket Mode, Block Kit, `slack-bolt`) |
 | Secret management | Infisical CLI (`infisical run -- <command>`) |
 | Containers | Docker Compose |
@@ -118,7 +121,7 @@ every RabbitMQ message:
 ```
 thread/
 ├── CLAUDE.md                        ← you are here
-├── CONTEXT.md                       ← architecture decisions (detailed)
+├── HANDOFF.md                       ← session handoff — current state + what's left
 ├── architecture_diagram.png         ← required by hackathon rules
 ├── LICENSE                          ← MIT
 ├── docker-compose.yml
@@ -295,27 +298,27 @@ CMD ["uv", "run", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001"]
 - BHA-24: 3 demo microservices (order/payment/inventory) scaffolded and running
 - BHA-26: SDK cancelled — ThreadMessage lives inline in thread_publisher.py
 - BHA-41: RabbitMQ in docker-compose, both queues created
-
-### In Progress 🔄
-- BHA-28: Splunk HEC logging, MCP trace visibility, failure alert, AI-generated dashboards
-
-### Up Next (in order)
-- BHA-30: SplunkMCPClient with timing logs on all 5 queries
-- BHA-31: InvestigationAgent with SPLUNK_AI_ENABLED flag + mcp_trace field
+- BHA-28: Splunk HEC logging, MCP trace visibility, failure alert
+- BHA-30: SplunkMCPClient with timing logs on all 6 queries
+- BHA-31: InvestigationAgent — 6 MCP queries + anomalydetect + SPLUNK_AI_ENABLED flag
 - BHA-42: thread_logs_queue consumer + SQLite store
 - BHA-32: ReplayEngine reading from SQLite
 - BHA-33: Slack bot — Block Kit messages + ack() → queue
 - BHA-43: slack_messages_queue consumer
-- BHA-35: E2E testing
-- BHA-36: Video recording
-- BHA-37: README + architecture diagram
-- BHA-38: Devpost submission
+- BHA-35: E2E testing — full loop verified (failure → 6 MCP → Slack → Replay → HTTP 200)
+- BHA-37: README fully updated (MCP tools, sequence diagram, slash commands)
+
+### Up Next (in order)
+- BHA-36: Video recording (< 3 min, follow demo script in HANDOFF.md)
+- BHA-38: Devpost submission (deadline June 15 2026 @ 09:00 PDT)
+
+### Remaining manual step
+- Commit `high-level-architecture.svg` — user creating in draw.io, save to repo root
 
 ### Cancelled ❌
 - BHA-34: Superseded by BHA-43
-
-### Optional (do only if time after BHA-38)
-- BHA-40: LLM summary in Slack message (Groq or Claude)
+- BHA-40: LLM summary in Slack — skipped for time
+- Dashboard XML creation — Splunk Cloud `__raw` proxy is read-only (POST → 303)
 
 ---
 
